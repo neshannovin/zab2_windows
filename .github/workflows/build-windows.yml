@@ -1,0 +1,137 @@
+name: Build Shavix Windows
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Vazirmatn font (falls back to bundled font)
+        shell: bash
+        run: |
+          for w in 400:Regular 500:Medium 700:Bold 900:Black; do
+            n="${w%%:*}"; f="${w##*:}"
+            rm -f v.ttf
+            if curl -fsSL --retry 3 -o v.ttf "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/fonts/ttf/Vazirmatn-$f.ttf" \
+               || curl -fsSL --retry 3 -o v.ttf "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-$f.ttf"; then
+              if [ -s v.ttf ]; then cp v.ttf "assets/fonts/app-$n.ttf"; echo "Vazirmatn $f installed"; fi
+            else
+              echo "::warning::Vazirmatn $f download failed, using bundled fallback"
+            fi
+          done
+          rm -f v.ttf
+          ls -la assets/fonts
+
+      - name: Set up NuGet (needed by flutter_tts / C++/WinRT)
+        uses: nuget/setup-nuget@v2
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Flutter version
+        run: |
+          flutter config --enable-windows-desktop
+          flutter --version
+
+      - name: Generate Windows platform files
+        run: flutter create --platforms=windows --org com.shavix --project-name shavix .
+
+      - name: Apply Shavix Windows configuration (icon, title, window size)
+        shell: pwsh
+        run: |
+          Copy-Item ci/windows/app_icon.ico windows/runner/resources/app_icon.ico -Force
+
+          $main = "windows/runner/main.cpp"
+          $c = Get-Content $main -Raw
+          $c = $c -replace 'Win32Window::Size size\(\s*\d+\s*,\s*\d+\s*\)', 'Win32Window::Size size(1360, 860)'
+          $c = $c -replace 'window\.Create\(L"[^"]*"', 'window.Create(L"Shavix"'
+          Set-Content $main $c -NoNewline
+
+          # minimum window size so the layout never gets squeezed
+          $w = "windows/runner/win32_window.cpp"
+          $c = Get-Content $w -Raw
+          $needle = 'switch (message) {'
+          if ($c.Contains('LPARAM const lparam') -and -not $c.Contains('WM_GETMINMAXINFO')) {
+            $idx = $c.IndexOf($needle)
+            if ($idx -ge 0) {
+              $inject = $needle + "`r`n    case WM_GETMINMAXINFO: {`r`n      auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);`r`n      mmi->ptMinTrackSize.x = 960;`r`n      mmi->ptMinTrackSize.y = 640;`r`n      return 0;`r`n    }"
+              $c = $c.Substring(0, $idx) + $inject + $c.Substring($idx + $needle.Length)
+              Set-Content $w $c -NoNewline
+              Write-Host "Minimum window size patch applied"
+            }
+          }
+
+          $rc = "windows/runner/Runner.rc"
+          $c = Get-Content $rc -Raw
+          $c = $c -replace '"FileDescription", "[^"]*"', '"FileDescription", "Shavix - English learning"'
+          $c = $c -replace '"ProductName", "[^"]*"', '"ProductName", "Shavix"'
+          $c = $c -replace '"CompanyName", "[^"]*"', '"CompanyName", "Shavix"'
+          Set-Content $rc $c -NoNewline
+
+          Select-String -Path $main -Pattern 'size\(|Create\('
+
+      - name: Get packages
+        run: flutter pub get
+
+      - name: Analyze (informational only)
+        continue-on-error: true
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Build Windows (release)
+        run: flutter build windows --release
+
+      - name: Bundle VC++ runtime and create portable ZIP
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path build/windows -Recurse -Filter shavix.exe | Where-Object { $_.FullName -match '\\Release\\' } | Select-Object -First 1
+          if (-not $exe) { throw "shavix.exe not found" }
+          $dir = $exe.DirectoryName
+          foreach ($dll in 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+            $src = Join-Path $env:WINDIR "System32\$dll"
+            if (Test-Path $src) { Copy-Item $src $dir -Force; Write-Host "bundled $dll" }
+          }
+          $ver = (Select-String -Path pubspec.yaml -Pattern '^version:\s*([0-9.]+)').Matches[0].Groups[1].Value
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "$dir\*" -DestinationPath "dist/Shavix-Windows-Portable-$ver.zip" -Force
+          Get-ChildItem dist
+
+      - name: Build installer (Inno Setup)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Null }
+          if (-not (Test-Path $iscc)) { $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source }
+          if (-not $iscc) { throw "Inno Setup not available" }
+          $out = (Resolve-Path dist).Path
+          & $iscc "/DAppVersion=$env:APP_VERSION" "/DSrcDir=$env:RELEASE_DIR" "/DOutDir=$out" ci/windows/installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          Get-ChildItem dist
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Shavix-Windows
+          path: dist/*
+
+      - name: Publish GitHub Release (only for tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
